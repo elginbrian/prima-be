@@ -1,6 +1,7 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List
 from datetime import datetime
+from src.infrastructure.storage.attachments_helper import AttachmentMetaDto
 
 class DocumentCreateDto(BaseModel):
     request_id: str
@@ -17,6 +18,7 @@ class DocumentCreateDto(BaseModel):
     document_number: Optional[str] = None
     file_url: Optional[str] = None
     mime_type: Optional[str] = None
+    attachments: Optional[List[AttachmentMetaDto]] = Field(default_factory=list)
     version_number: Optional[int] = 1
     parent_document_id: Optional[str] = None
     revision_notes: Optional[str] = None
@@ -25,6 +27,7 @@ class DocumentRevisionCreateDto(BaseModel):
     name: Optional[str] = None
     file_url: Optional[str] = None
     mime_type: Optional[str] = None
+    attachments: Optional[List[AttachmentMetaDto]] = Field(default_factory=list)
     pic_id: str
     pic_name: str
     revision_notes: str
@@ -36,6 +39,9 @@ class DocumentUpdateDto(BaseModel):
     issues: Optional[List[str]] = None
     next_action: Optional[str] = None
     revision_notes: Optional[str] = None
+    file_url: Optional[str] = None
+    mime_type: Optional[str] = None
+    attachments: Optional[List[AttachmentMetaDto]] = None
 
 class DocumentResponseDto(BaseModel):
     id: str
@@ -55,6 +61,7 @@ class DocumentResponseDto(BaseModel):
     file_url: Optional[str]
     file_url_signed: Optional[str] = None
     mime_type: Optional[str]
+    attachments: List[AttachmentMetaDto] = Field(default_factory=list)
     version_number: int = 1
     parent_document_id: Optional[str] = None
     revision_notes: Optional[str] = None

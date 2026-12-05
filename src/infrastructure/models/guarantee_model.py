@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Float, DateTime, ForeignKey, Text
+from sqlalchemy import Column, String, Float, DateTime, ForeignKey, Text, JSON
 from sqlalchemy.orm import relationship
 from datetime import datetime, timezone
 from src.infrastructure.database import Base
@@ -34,6 +34,7 @@ class GuaranteeModel(Base):
     
     # File storage
     file_url = Column(Text, nullable=True) # Store object key or full URL
+    attachments = Column(JSON, nullable=False, default=list, server_default="[]")
 
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(DateTime(timezone=True), nullable=False,

@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from typing import Optional
+from typing import List, Optional
 from uuid import uuid4
 
 from src.infrastructure.database import get_db
@@ -19,6 +19,12 @@ from src.application.dtos.guarantee_dto import (
     AmendGuaranteeDto,
 )
 from src.infrastructure.storage.s3_service import s3_service
+from src.infrastructure.storage.attachments_helper import (
+    MAX_FILES_PER_ENTITY,
+    hydrate_attachments,
+    read_upload_files_list,
+    upload_multiple_files_to_storage,
+)
 from src.infrastructure.ai.gemini_service import gemini_service
 from src.infrastructure.config import settings
 from src.domain.exceptions import ValidationException
@@ -36,6 +42,31 @@ ALLOWED_CONTENT_TYPES = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
     "application/msword": "doc",
 }
+
+
+def _serialize_guarantee(g: GuaranteeModel, proc_amount: Optional[float] = None) -> dict:
+    """Serializes GuaranteeModel with hydrated attachments, presigned URLs, and 5%/1% threshold checks."""
+    hydrated_atts = hydrate_attachments(
+        getattr(g, "attachments", None),
+        fallback_file_url=g.file_url,
+        fallback_file_name=f"Jaminan_{(g.reference_no or g.id).replace('/', '_')}.pdf",
+        expiration=1800,
+    )
+    g_data = GuaranteeResponseDto.model_validate(g).model_dump(mode="json")
+    g_data["attachments"] = hydrated_atts
+    if g.file_url and not str(g.file_url).startswith(("http://", "https://")):
+        url = s3_service.generate_presigned_url(g.file_url, expiration=1800)
+        g_data["file_url_signed"] = url if url else g.file_url
+    elif g.file_url:
+        g_data["file_url_signed"] = g.file_url
+    elif hydrated_atts:
+        g_data["file_url_signed"] = hydrated_atts[0].get("file_url_signed")
+
+    compliant, min_req, warning = _evaluate_threshold(g.type, g.value, proc_amount)
+    g_data["is_threshold_compliant"] = compliant
+    g_data["min_required_value"] = min_req
+    g_data["threshold_warning"] = warning
+    return g_data
 
 def _evaluate_threshold(guarantee_type: str, value: float, procurement_amount: Optional[float]):
     if not procurement_amount or procurement_amount <= 0:
@@ -60,33 +91,27 @@ def _evaluate_threshold(guarantee_type: str, value: float, procurement_amount: O
 
 @router.post("/extract")
 async def extract_guarantee(
-    file: UploadFile = File(...),
+    files: Optional[List[UploadFile]] = File(None),
+    file: Optional[UploadFile] = File(None),
     ai_tier: str = Form("cekatan"),
     db: AsyncSession = Depends(get_db),
 ):
-    """Extract data from guarantee, contract, or bid letter document using Gemini AI or Custom AI OCR"""
+    """Extract data from 1 or more guarantee, contract, or bid letter documents using Gemini AI or Custom AI OCR"""
     try:
         from src.presentation.api.v1.integrations import _load_synced_integration_config
         await _load_synced_integration_config(db)
     except Exception:
         pass
 
-    fname = (file.filename or "").lower()
-    if file.content_type not in ALLOWED_CONTENT_TYPES and not fname.endswith((".pdf", ".jpg", ".jpeg", ".png", ".docx", ".doc")):
-        raise ValidationException("Format file tidak didukung. Gunakan PDF, DOCX, JPG, atau PNG.")
-
-    max_bytes = settings.max_upload_mb * 1024 * 1024
-    content = await file.read(max_bytes + 1)
-    if len(content) > max_bytes:
-        raise ValidationException(f"Ukuran file melebihi batas {settings.max_upload_mb} MB.")
-    if not content:
-        raise ValidationException("File kosong.")
+    collected = await read_upload_files_list(files=files, file=file, max_files=MAX_FILES_PER_ENTITY)
+    for _, mime_type, fname in collected:
+        lower = fname.lower()
+        if mime_type not in ALLOWED_CONTENT_TYPES and not lower.endswith((".pdf", ".jpg", ".jpeg", ".png", ".webp", ".docx", ".doc")):
+            raise ValidationException(f"Format file '{fname}' tidak didukung. Gunakan PDF, DOCX, JPG, atau PNG.")
 
     data = await gemini_service.extract_guarantee_data(
-        content,
-        file.content_type or "application/pdf",
-        filename=file.filename,
         ai_tier=ai_tier,
+        files=collected,
     )
     return success_response(data=data, message="Data extracted successfully")
 
@@ -112,21 +137,7 @@ async def get_guarantees(request_id: Optional[str] = None, db: AsyncSession = De
         for r_id, r_amt in req_res.all():
             req_amounts[r_id] = r_amt
 
-    # Process presigned urls and threshold check
-    data = []
-    for g in guarantees:
-        g_data = GuaranteeResponseDto.model_validate(g).model_dump(mode="json")
-        if g.file_url and not g.file_url.startswith("http"):
-            url = s3_service.generate_presigned_url(g.file_url)
-            g_data["file_url_signed"] = url if url else g.file_url
-        
-        amt = req_amounts.get(g.request_id)
-        compliant, min_req, warning = _evaluate_threshold(g.type, g.value, amt)
-        g_data["is_threshold_compliant"] = compliant
-        g_data["min_required_value"] = min_req
-        g_data["threshold_warning"] = warning
-        data.append(g_data)
-        
+    data = [_serialize_guarantee(g, req_amounts.get(g.request_id)) for g in guarantees]
     return success_response(data=data, message="Guarantees fetched")
 
 
@@ -184,20 +195,10 @@ async def get_guarantee_by_id(id: str, db: AsyncSession = Depends(get_db)):
     if not guarantee:
         raise HTTPException(status_code=404, detail="Guarantee not found")
         
-    g_data = GuaranteeResponseDto.model_validate(guarantee).model_dump(mode="json")
-    if guarantee.file_url and not guarantee.file_url.startswith("http"):
-        url = s3_service.generate_presigned_url(guarantee.file_url)
-        g_data["file_url_signed"] = url if url else guarantee.file_url
-    
     p_req = await db.scalar(
         select(ProcurementRequestModel).where(ProcurementRequestModel.id == guarantee.request_id)
     )
-    amt = p_req.amount if p_req else None
-    compliant, min_req, warning = _evaluate_threshold(guarantee.type, guarantee.value, amt)
-    g_data["is_threshold_compliant"] = compliant
-    g_data["min_required_value"] = min_req
-    g_data["threshold_warning"] = warning
-        
+    g_data = _serialize_guarantee(guarantee, p_req.amount if p_req else None)
     return success_response(data=g_data, message=f"Guarantee {id} fetched")
 
 
@@ -205,25 +206,21 @@ async def get_guarantee_by_id(id: str, db: AsyncSession = Depends(get_db)):
 async def add_guarantee(payload: GuaranteeCreateDto, db: AsyncSession = Depends(get_db)):
     """Add a new guarantee"""
     new_id = f"G-{uuid4().hex[:8].upper()}"
-    guarantee = GuaranteeModel(id=new_id, **payload.model_dump())
+    payload_dict = payload.model_dump()
+    if payload_dict.get("attachments"):
+        payload_dict["attachments"] = [
+            a.model_dump() if hasattr(a, "model_dump") else dict(a)
+            for a in payload_dict["attachments"]
+        ]
+    guarantee = GuaranteeModel(id=new_id, **payload_dict)
     db.add(guarantee)
     await db.commit()
     await db.refresh(guarantee)
 
-    g_data = GuaranteeResponseDto.model_validate(guarantee).model_dump(mode="json")
-    if guarantee.file_url and not guarantee.file_url.startswith("http"):
-        url = s3_service.generate_presigned_url(guarantee.file_url, expiration=1800)
-        g_data["file_url_signed"] = url if url else guarantee.file_url
-    elif guarantee.file_url:
-        g_data["file_url_signed"] = guarantee.file_url
     p_req = await db.scalar(
         select(ProcurementRequestModel).where(ProcurementRequestModel.id == guarantee.request_id)
     )
-    amt = p_req.amount if p_req else None
-    compliant, min_req, warning = _evaluate_threshold(guarantee.type, guarantee.value, amt)
-    g_data["is_threshold_compliant"] = compliant
-    g_data["min_required_value"] = min_req
-    g_data["threshold_warning"] = warning
+    g_data = _serialize_guarantee(guarantee, p_req.amount if p_req else None)
 
     n8n_webhook_service.emit("guarantee.created", g_data)
     return success_response(
@@ -235,7 +232,7 @@ async def add_guarantee(payload: GuaranteeCreateDto, db: AsyncSession = Depends(
 
 @router.patch("/{id}")
 async def update_guarantee(id: str, payload: GuaranteeUpdateDto, db: AsyncSession = Depends(get_db)):
-    """Update guarantee details (e.g. extend expiry)"""
+    """Update guarantee details (e.g. extend expiry or attachments)"""
     query = select(GuaranteeModel).where(GuaranteeModel.id == id)
     result = await db.execute(query)
     guarantee = result.scalar_one_or_none()
@@ -244,26 +241,23 @@ async def update_guarantee(id: str, payload: GuaranteeUpdateDto, db: AsyncSessio
         raise HTTPException(status_code=404, detail="Guarantee not found")
         
     update_data = payload.model_dump(exclude_unset=True)
+    if "attachments" in update_data and update_data["attachments"] is not None:
+        update_data["attachments"] = [
+            a.model_dump() if hasattr(a, "model_dump") else dict(a)
+            for a in update_data["attachments"]
+        ]
+        if not update_data.get("file_url") and update_data["attachments"]:
+            update_data["file_url"] = update_data["attachments"][0].get("file_url")
     for key, value in update_data.items():
         setattr(guarantee, key, value)
         
     await db.commit()
     await db.refresh(guarantee)
 
-    g_data = GuaranteeResponseDto.model_validate(guarantee).model_dump(mode="json")
-    if guarantee.file_url and not guarantee.file_url.startswith("http"):
-        url = s3_service.generate_presigned_url(guarantee.file_url, expiration=1800)
-        g_data["file_url_signed"] = url if url else guarantee.file_url
-    elif guarantee.file_url:
-        g_data["file_url_signed"] = guarantee.file_url
     p_req = await db.scalar(
         select(ProcurementRequestModel).where(ProcurementRequestModel.id == guarantee.request_id)
     )
-    amt = p_req.amount if p_req else None
-    compliant, min_req, warning = _evaluate_threshold(guarantee.type, guarantee.value, amt)
-    g_data["is_threshold_compliant"] = compliant
-    g_data["min_required_value"] = min_req
-    g_data["threshold_warning"] = warning
+    g_data = _serialize_guarantee(guarantee, p_req.amount if p_req else None)
 
     n8n_webhook_service.emit("guarantee.amended", g_data)
     return success_response(
@@ -271,16 +265,74 @@ async def update_guarantee(id: str, payload: GuaranteeUpdateDto, db: AsyncSessio
         message=f"Guarantee {id} updated"
     )
 
-@router.delete("/{id}")
-async def delete_guarantee(id: str, db: AsyncSession = Depends(get_db)):
-    """Delete a guarantee and remove its stored S3/local file."""
+
+@router.post("/{id}/attachments", summary="Upload 1 to 10 attachment files directly to a guarantee")
+async def upload_guarantee_attachments(
+    id: str,
+    files: Optional[List[UploadFile]] = File(None),
+    file: Optional[UploadFile] = File(None),
+    replace: bool = Form(False),
+    db: AsyncSession = Depends(get_db),
+):
+    """Uploads 1..10 files (local or imported from Google Drive) and attaches them to a single guarantee."""
     result = await db.execute(select(GuaranteeModel).where(GuaranteeModel.id == id))
     guarantee = result.scalar_one_or_none()
     if not guarantee:
         raise HTTPException(status_code=404, detail="Guarantee not found")
 
+    collected = await read_upload_files_list(files=files, file=file, max_files=MAX_FILES_PER_ENTITY)
+    existing = [] if replace else list(getattr(guarantee, "attachments", None) or [])
+    if not existing and not replace and guarantee.file_url:
+        existing = hydrate_attachments([], fallback_file_url=guarantee.file_url, fallback_file_name=f"{guarantee.reference_no or id}.pdf")
+    if len(existing) + len(collected) > MAX_FILES_PER_ENTITY:
+        raise ValidationException(
+            f"Total berkas dalam 1 jaminan tidak boleh melebihi {MAX_FILES_PER_ENTITY} berkas (saat ini {len(existing)} berkas)."
+        )
+
+    for _, mime_type, fname in collected:
+        lower = fname.lower()
+        if mime_type not in ALLOWED_CONTENT_TYPES and not lower.endswith((".pdf", ".jpg", ".jpeg", ".png", ".webp", ".docx", ".doc")):
+            raise ValidationException(f"Format file '{fname}' tidak didukung. Gunakan PDF, DOCX, JPG, atau PNG.")
+
+    uploaded_meta = upload_multiple_files_to_storage(
+        collected,
+        prefix=f"guarantees/{id}",
+        max_files=MAX_FILES_PER_ENTITY,
+    )
+    merged = existing + uploaded_meta
+    guarantee.attachments = merged
+    if not guarantee.file_url or replace:
+        guarantee.file_url = merged[0]["file_url"]
+
+    await db.commit()
+    await db.refresh(guarantee)
+
+    p_req = await db.scalar(
+        select(ProcurementRequestModel).where(ProcurementRequestModel.id == guarantee.request_id)
+    )
+    g_data = _serialize_guarantee(guarantee, p_req.amount if p_req else None)
+    return success_response(
+        data=g_data,
+        message=f"{len(uploaded_meta)} berkas berhasil dilampirkan ke jaminan",
+    )
+
+
+@router.delete("/{id}")
+async def delete_guarantee(id: str, db: AsyncSession = Depends(get_db)):
+    """Delete a guarantee and remove all stored S3/local files."""
+    result = await db.execute(select(GuaranteeModel).where(GuaranteeModel.id == id))
+    guarantee = result.scalar_one_or_none()
+    if not guarantee:
+        raise HTTPException(status_code=404, detail="Guarantee not found")
+
+    keys_to_delete = set()
     if guarantee.file_url:
-        s3_service.delete_file(guarantee.file_url)
+        keys_to_delete.add(guarantee.file_url)
+    for att in list(getattr(guarantee, "attachments", None) or []):
+        if isinstance(att, dict) and att.get("file_url"):
+            keys_to_delete.add(att["file_url"])
+    for key in keys_to_delete:
+        s3_service.delete_file(key)
 
     await db.delete(guarantee)
     await db.commit()

@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     allow_mock_ai: bool = False
 
     # Upload limits
-    max_upload_mb: int = 10
+    max_upload_mb: int = 25
 
     # Optional Cloudflare token for automated DNS deployment
     cloudflare_api_token: str | None = None

@@ -1,6 +1,7 @@
-from pydantic import BaseModel, ConfigDict
-from typing import Optional
+from pydantic import BaseModel, ConfigDict, Field
+from typing import Optional, List
 from datetime import datetime
+from src.infrastructure.storage.attachments_helper import AttachmentMetaDto
 
 class GuaranteeCreateDto(BaseModel):
     request_id: str
@@ -18,6 +19,8 @@ class GuaranteeCreateDto(BaseModel):
     pic_name: str
     status: str = "Active"
     next_action: Optional[str] = None
+    file_url: Optional[str] = None
+    attachments: Optional[List[AttachmentMetaDto]] = Field(default_factory=list)
 
 class GuaranteeUpdateDto(BaseModel):
     reference_no: Optional[str] = None
@@ -33,10 +36,12 @@ class GuaranteeUpdateDto(BaseModel):
     status: Optional[str] = None
     next_action: Optional[str] = None
     file_url: Optional[str] = None
+    attachments: Optional[List[AttachmentMetaDto]] = None
 
 class GuaranteeResponseDto(GuaranteeCreateDto):
     id: str
     file_url: Optional[str] = None
+    attachments: List[AttachmentMetaDto] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
     is_threshold_compliant: Optional[bool] = None

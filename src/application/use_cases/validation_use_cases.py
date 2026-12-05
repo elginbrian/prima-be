@@ -12,7 +12,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone, timedelta
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc, or_, func
@@ -26,6 +26,12 @@ from src.infrastructure.models.deadline_model import DeadlineModel
 from src.infrastructure.models.activity_model import ProcurementActivityLogModel
 from src.infrastructure.models.notification_model import NotificationModel
 from src.infrastructure.storage.s3_service import s3_service
+from src.infrastructure.storage.attachments_helper import (
+    MAX_FILES_PER_ENTITY,
+    hydrate_attachments,
+    read_attachments_bytes,
+    upload_multiple_files_to_storage,
+)
 from src.infrastructure.ai.gemini_service import gemini_service
 from src.infrastructure.integrations import n8n_webhook_service
 
@@ -117,9 +123,12 @@ async def _run_analyze_background(
     actor_name: Optional[str],
     request_id: Optional[str],
     ai_tier: str,
+    files_list: Optional[List[Tuple[bytes, str, str]]] = None,
+    attachments_meta: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     async with _AI_BG_SEMAPHORE:
         try:
+            eff_files = list(files_list or []) or [(file_content, mime_type, filename)]
             ai_result = await gemini_service.validate_document_checklist(
                 file_content=file_content,
                 mime_type=mime_type,
@@ -129,6 +138,7 @@ async def _run_analyze_background(
                 available_workflow_stages=active_stage_names or None,
                 ai_tier=ai_tier,
                 allow_long_timeout=True,
+                files=eff_files,
             )
 
             ai_meta = ai_result.get("_ai_meta") or {}
@@ -192,6 +202,7 @@ async def _run_analyze_background(
                             procurement_step=existing_req.current_step,
                             file_url=file_url,
                             mime_type=mime_type,
+                            attachments=attachments_meta or [],
                             version_number=1,
                         )
                         db.add(doc_record)
@@ -292,9 +303,11 @@ async def _run_reevaluate_background(
     actor_id: Optional[str],
     actor_name: Optional[str],
     ai_tier: str,
+    files_list: Optional[List[Tuple[bytes, str, str]]] = None,
 ) -> None:
     async with _AI_BG_SEMAPHORE:
         try:
+            eff_files = list(files_list or []) or [(file_bytes, mime_type, document_name)]
             ai_result = await gemini_service.validate_document_checklist(
                 file_content=file_bytes,
                 mime_type=mime_type,
@@ -304,6 +317,7 @@ async def _run_reevaluate_background(
                 available_workflow_stages=active_stage_names or None,
                 ai_tier=ai_tier,
                 allow_long_timeout=True,
+                files=eff_files,
             )
 
             ai_meta = ai_result.get("_ai_meta") or {}
@@ -823,6 +837,7 @@ class AnalyzeDocumentChecklistUseCase:
         request_id: Optional[str] = None,
         ai_tier: str = "cekatan",
         async_mode: bool = True,
+        files: Optional[List[Tuple[bytes, str, str]]] = None,
     ) -> DocumentValidationResponseDto:
         try:
             from src.presentation.api.v1.integrations import _load_synced_integration_config
@@ -865,20 +880,30 @@ class AnalyzeDocumentChecklistUseCase:
         )
         active_stage_names = [s.step_name for s in stages_res.scalars().all()]
 
-        # 3. Upload to local volume / S3 storage
-        file_url = None
-        object_key = f"documents/validations/{uuid.uuid4().hex[:8]}/{filename}"
-        try:
-            file_url = s3_service.upload_file(io.BytesIO(file_content), object_key, content_type=mime_type)
-        except Exception:
-            file_url = f"/uploads/{filename}"
+        # 3. Upload 1 or more files to local volume / S3 storage
+        eff_files: List[Tuple[bytes, str, str]] = list(files or [])
+        if not eff_files:
+            eff_files = [(file_content, mime_type, filename)]
 
         validation_id = f"VAL-{uuid.uuid4().hex[:8].upper()}"
+        attachments_meta = upload_multiple_files_to_storage(
+            eff_files,
+            prefix=f"documents/validations/{validation_id}",
+            max_files=MAX_FILES_PER_ENTITY,
+        )
+        file_url = attachments_meta[0]["file_url"]
+        primary_mime = attachments_meta[0].get("mime_type") or mime_type
+        primary_filename = attachments_meta[0].get("file_name") or filename
+        display_doc_name = (
+            primary_filename
+            if len(eff_files) == 1
+            else f"{primary_filename} (+{len(eff_files) - 1} berkas)"
+        )
         now = datetime.now(timezone.utc)
 
         # ── ASYNC BACKGROUND PATH (Default) ──────────────────────────────────
         if async_mode:
-            clean_title = filename.rsplit(".", 1)[0].replace("_", " ").title()
+            clean_title = primary_filename.rsplit(".", 1)[0].replace("_", " ").title()
             placeholder_result: Dict[str, Any] = {
                 "summary": "Dokumen sedang dianalisis AI di latar belakang. Anda dapat berpindah halaman dan akan menerima notifikasi saat selesai.",
                 "checklist_evaluations": [],
@@ -897,9 +922,10 @@ class AnalyzeDocumentChecklistUseCase:
                 document_id=None,
                 profile_id=profile.id if profile else None,
                 profile_name=profile.name if profile else None,
-                document_name=filename,
+                document_name=display_doc_name,
                 document_file_url=file_url,
-                mime_type=mime_type,
+                mime_type=primary_mime,
+                attachments=attachments_meta,
                 user_prompt=custom_prompt,
                 checklist_snapshot=compiled_rules,
                 validation_result=placeholder_result,
@@ -919,9 +945,9 @@ class AnalyzeDocumentChecklistUseCase:
             _schedule_bg_task(
                 _run_analyze_background(
                     validation_id=validation_id,
-                    file_content=file_content,
-                    filename=filename,
-                    mime_type=mime_type,
+                    file_content=eff_files[0][0],
+                    filename=display_doc_name,
+                    mime_type=primary_mime,
                     file_url=file_url,
                     compiled_rules=compiled_rules,
                     custom_prompt=custom_prompt,
@@ -936,6 +962,8 @@ class AnalyzeDocumentChecklistUseCase:
                     actor_name=actor_name,
                     request_id=request_id,
                     ai_tier=norm_tier,
+                    files_list=eff_files,
+                    attachments_meta=attachments_meta,
                 )
             )
 
@@ -943,7 +971,9 @@ class AnalyzeDocumentChecklistUseCase:
                 id=log_model.id,
                 document_name=log_model.document_name,
                 document_file_url=log_model.document_file_url,
+                file_url_signed=s3_service.generate_presigned_url(file_url, expiration=1800, inline_filename=primary_filename) if file_url else None,
                 mime_type=log_model.mime_type,
+                attachments=hydrate_attachments(attachments_meta),
                 profile_id=log_model.profile_id,
                 profile_name=log_model.profile_name,
                 overall_score=0.0,
@@ -974,14 +1004,15 @@ class AnalyzeDocumentChecklistUseCase:
 
         # ── SYNCHRONOUS PATH ─────────────────────────────────────────────────
         ai_result = await gemini_service.validate_document_checklist(
-            file_content=file_content,
-            mime_type=mime_type,
+            file_content=eff_files[0][0],
+            mime_type=primary_mime,
             checklist_items=compiled_rules,
             custom_prompt=custom_prompt,
-            document_name=filename,
+            document_name=display_doc_name,
             available_workflow_stages=active_stage_names or None,
             ai_tier=norm_tier,
             allow_long_timeout=False,
+            files=eff_files,
         )
         ai_meta = ai_result.get("_ai_meta") or {}
 
@@ -1028,7 +1059,7 @@ class AnalyzeDocumentChecklistUseCase:
                 doc_record = DocumentModel(
                     id=linked_doc_id,
                     request_id=request_id,
-                    name=filename,
+                    name=display_doc_name,
                     type="Wajib",
                     document_kind=profile.document_kind if profile else "Kerangka Acuan Kerja (KAK) & Spesifikasi Teknis",
                     status=doc_status,
@@ -1039,7 +1070,8 @@ class AnalyzeDocumentChecklistUseCase:
                     next_action=recommendations[0] if recommendations else "Lanjutkan ke tahapan pengadaan.",
                     procurement_step=existing_req.current_step,
                     file_url=file_url,
-                    mime_type=mime_type,
+                    mime_type=primary_mime,
+                    attachments=attachments_meta,
                     version_number=1,
                 )
                 self.session.add(doc_record)
@@ -1052,7 +1084,7 @@ class AnalyzeDocumentChecklistUseCase:
                     action="DOCUMENT_VALIDATED",
                     previous_state=None,
                     new_state=compliance_status,
-                    notes=f"Dokumen '{filename}' divalidasi AI (Skor: {overall_score:.1f}%, Status: {compliance_status}).",
+                    notes=f"Dokumen '{display_doc_name}' divalidasi AI (Skor: {overall_score:.1f}%, Status: {compliance_status}).",
                     created_at=now,
                 )
                 self.session.add(act_log)
@@ -1063,9 +1095,10 @@ class AnalyzeDocumentChecklistUseCase:
             document_id=linked_doc_id,
             profile_id=profile.id if profile else None,
             profile_name=profile.name if profile else None,
-            document_name=filename,
+            document_name=display_doc_name,
             document_file_url=file_url,
-            mime_type=mime_type,
+            mime_type=primary_mime,
+            attachments=attachments_meta,
             user_prompt=custom_prompt,
             checklist_snapshot=compiled_rules,
             validation_result=ai_result,
@@ -1152,6 +1185,12 @@ class AnalyzeDocumentChecklistUseCase:
             document_file_url=log_model.document_file_url,
             file_url_signed=signed_file_url,
             mime_type=log_model.mime_type,
+            attachments=hydrate_attachments(
+                getattr(log_model, "attachments", None),
+                fallback_file_url=log_model.document_file_url,
+                fallback_file_name=log_model.document_name,
+                fallback_mime_type=log_model.mime_type,
+            ),
             profile_id=log_model.profile_id,
             profile_name=log_model.profile_name,
             overall_score=log_model.overall_score,
@@ -1222,18 +1261,23 @@ class ReevaluateValidationUseCase:
         )
         active_stage_names = [s.step_name for s in stages_res.scalars().all()]
 
-        # Read original file bytes from storage (or fallback to metadata text if seeded document)
-        file_bytes = s3_service.read_file_bytes(val_log.document_file_url)
-        mime_type = val_log.mime_type or "application/pdf"
-        if not file_bytes:
+        # Read all attached files from storage (or fallback to metadata text if seeded document)
+        loaded_files = read_attachments_bytes(
+            getattr(val_log, "attachments", None),
+            fallback_file_url=val_log.document_file_url,
+            fallback_file_name=val_log.document_name,
+            fallback_mime_type=val_log.mime_type,
+        )
+        if not loaded_files:
             prev_summary = (val_log.validation_result or {}).get("summary", "")
             fallback_context = (
                 f"Dokumen: {val_log.document_name}\n"
                 f"Profil Standar: {val_log.profile_name or '-'}\n"
                 f"Ringkasan Sebelumnya: {prev_summary}\n"
             )
-            file_bytes = fallback_context.encode("utf-8")
-            mime_type = "text/plain"
+            loaded_files = [(fallback_context.encode("utf-8"), "text/plain", val_log.document_name)]
+
+        file_bytes, mime_type, _ = loaded_files[0]
 
         if use_async:
             val_log.user_prompt = custom_prompt
@@ -1263,6 +1307,7 @@ class ReevaluateValidationUseCase:
                     actor_id=actor_id,
                     actor_name=actor_name,
                     ai_tier=norm_tier,
+                    files_list=loaded_files,
                 )
             )
             return await log_uc.get_by_id(val_log.id)
@@ -1276,6 +1321,7 @@ class ReevaluateValidationUseCase:
             available_workflow_stages=active_stage_names or None,
             ai_tier=norm_tier,
             allow_long_timeout=False,
+            files=loaded_files,
         )
         ai_meta = ai_result.get("_ai_meta") or {}
 
@@ -1409,6 +1455,8 @@ class PublishValidationToTrackerUseCase:
                     existing_doc.request_id = existing_req.id
                     existing_doc.status = doc_status
                     existing_doc.issues = issues
+                    if getattr(val_log, "attachments", None):
+                        existing_doc.attachments = list(val_log.attachments)
             else:
                 doc_id = f"DOC-{uuid.uuid4().hex[:8].upper()}"
                 doc_record = DocumentModel(
@@ -1430,6 +1478,7 @@ class PublishValidationToTrackerUseCase:
                     procurement_step=existing_req.current_step,
                     file_url=val_log.document_file_url,
                     mime_type=val_log.mime_type,
+                    attachments=list(getattr(val_log, "attachments", None) or []),
                     version_number=1,
                 )
                 self.session.add(doc_record)
@@ -1584,6 +1633,7 @@ class PublishValidationToTrackerUseCase:
                 procurement_step=current_stage_step,
                 file_url=val_log.document_file_url,
                 mime_type=val_log.mime_type,
+                attachments=list(getattr(val_log, "attachments", None) or []),
                 version_number=1,
             )
             self.session.add(doc_record)
@@ -1692,6 +1742,12 @@ class GetValidationLogsUseCase:
                     profile_name=l.profile_name,
                     document_name=l.document_name,
                     document_file_url=l.document_file_url,
+                    attachments=hydrate_attachments(
+                        getattr(l, "attachments", None),
+                        fallback_file_url=l.document_file_url,
+                        fallback_file_name=l.document_name,
+                        fallback_mime_type=l.mime_type,
+                    ),
                     overall_score=l.overall_score,
                     passing_score_threshold=l.passing_score_threshold or 80.0,
                     compliance_status=l.compliance_status,
@@ -1878,6 +1934,12 @@ class GetValidationLogsUseCase:
             document_file_url=l.document_file_url,
             file_url_signed=signed_file_url,
             mime_type=l.mime_type,
+            attachments=hydrate_attachments(
+                getattr(l, "attachments", None),
+                fallback_file_url=l.document_file_url,
+                fallback_file_name=l.document_name,
+                fallback_mime_type=l.mime_type,
+            ),
             profile_id=l.profile_id,
             profile_name=l.profile_name,
             overall_score=l.overall_score,

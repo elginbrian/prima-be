@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import select, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -222,6 +222,7 @@ class OmniAssistantUseCase:
         page_context: str | None = None,
         ai_tier: str | None = None,
         custom_model_id: str | None = None,
+        attachments: Optional[List[Tuple[bytes, str, str]]] = None,
     ) -> OmniAssistantResponseDto:
         snapshot = await self._build_workspace_snapshot()
         context_json = json.dumps(snapshot, ensure_ascii=False)
@@ -249,17 +250,17 @@ class OmniAssistantUseCase:
         # Check if selected custom model uses External via MCP (Takeover)
         if selected_custom and gemini_service.normalize_provider_kind(selected_custom.get("provider_kind")) == "external_mcp":
             agent_label = str(selected_custom.get("display_name") or "External Agent Takeover (MCP)")
+            eff_files = list(attachments or [])
+            if not eff_files and attachment_bytes and attachment_filename:
+                eff_files.append((attachment_bytes, (attachment_mime or "application/octet-stream").lower(), attachment_filename))
             extracted_att = ""
-            if attachment_bytes and attachment_filename:
-                extracted_att = gemini_service._extract_document_text(
-                    attachment_bytes,
-                    (attachment_mime or "application/octet-stream").lower(),
-                    attachment_filename,
-                )
+            if eff_files:
+                _, extracted_att = gemini_service._prepare_multifile_context(eff_files)
+            joined_names = ", ".join(f[2] for f in eff_files) if eff_files else attachment_filename
             ticket = gemini_service.enqueue_takeover_ticket(
                 user_query=query,
                 page_context=page_context or "",
-                attachment_filename=attachment_filename,
+                attachment_filename=joined_names,
                 attachment_extracted_text=extracted_att,
                 conversation_history_text=history_text,
                 workspace_summary=snapshot,
@@ -294,6 +295,7 @@ class OmniAssistantUseCase:
             attachment_bytes=attachment_bytes,
             attachment_mime=attachment_mime,
             attachment_filename=attachment_filename,
+            attachments=attachments,
             page_context_text=page_context or "",
             ai_tier=effective_tier,
             custom_model_id=custom_model_id,

@@ -52,7 +52,11 @@ async def update_settings(
     # Preserve internal AI & plugin config keys stored in department_reviewers
     merged_reviewers = dict(payload.department_reviewers or {})
     if isinstance(settings.department_reviewers, dict):
-        for reserved_key in ("__ai_integration_config__", "__n8n_plugin_config__"):
+        for reserved_key in (
+            "__ai_integration_config__",
+            "__n8n_plugin_config__",
+            "__google_drive_plugin_config__",
+        ):
             if reserved_key in settings.department_reviewers:
                 merged_reviewers[reserved_key] = settings.department_reviewers[reserved_key]
     settings.department_reviewers = merged_reviewers

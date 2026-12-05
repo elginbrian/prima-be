@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends
-from src.presentation.api.v1 import health, auth, procurement, documents, guarantees, deadlines, settings, notifications, users, workflow, ai_assistant, integrations, plugins_n8n
+from src.presentation.api.v1 import health, auth, procurement, documents, guarantees, deadlines, settings, notifications, users, workflow, ai_assistant, integrations, plugins_n8n, plugins_gdrive
 from src.presentation.auth_dependencies import get_current_user
 
 api_router = APIRouter()
@@ -21,3 +21,4 @@ api_router.include_router(workflow.router, dependencies=protected)
 api_router.include_router(ai_assistant.router, dependencies=protected)
 api_router.include_router(integrations.router, dependencies=protected)
 api_router.include_router(plugins_n8n.router, dependencies=protected)
+api_router.include_router(plugins_gdrive.router, dependencies=protected)

@@ -1010,6 +1010,49 @@ class GeminiService:
 
         return ""
 
+    @classmethod
+    def _prepare_multifile_context(
+        cls,
+        files_list: List[Tuple[bytes, str, str]],
+        *,
+        max_inline_total_bytes: int = 18 * 1024 * 1024,
+        max_total_chars: int = 26000,
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        """
+        Extracts text sections and bounded multimodal inline_data parts across multiple files.
+        Ensures Gemini / Custom AI receives clean file boundaries and stays under payload caps.
+        """
+        parts_payload: List[Dict[str, Any]] = []
+        text_sections: List[str] = []
+        inline_bytes_used = 0
+        per_file_char_budget = max(3500, max_total_chars // max(1, len(files_list)))
+
+        for idx, (content, mime_type, filename) in enumerate(files_list, start=1):
+            if not content:
+                continue
+            safe_mime = (mime_type or "application/octet-stream").lower()
+            safe_name = filename or f"berkas_{idx}"
+
+            if (safe_mime.startswith("image/") or safe_mime == "application/pdf") and (
+                inline_bytes_used + len(content) <= max_inline_total_bytes
+            ):
+                b64_data = base64.b64encode(content).decode("ascii")
+                parts_payload.append({"inline_data": {"mime_type": safe_mime, "data": b64_data}})
+                inline_bytes_used += len(content)
+
+            extracted = cls._extract_document_text(content, safe_mime, safe_name)
+            if extracted:
+                text_sections.append(
+                    f"=== BERKAS {idx}: {safe_name} ===\n{extracted[:per_file_char_budget]}"
+                )
+            else:
+                text_sections.append(
+                    f"=== BERKAS {idx}: {safe_name} ({safe_mime}) ===\n(Dibaca melalui lampiran visual/PDF)"
+                )
+
+        combined_text = "\n\n".join(text_sections)[:max_total_chars]
+        return parts_payload, combined_text
+
     @staticmethod
     def _normalize_weights_to_100(rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Normalize a list of extracted rule weights proportionally to sum to 100."""
@@ -1044,24 +1087,24 @@ class GeminiService:
 
     async def extract_guarantee_data(
         self,
-        file_content: bytes,
-        mime_type: str,
+        file_content: Optional[bytes] = None,
+        mime_type: str = "application/pdf",
         filename: Optional[str] = None,
         ai_tier: str = "cekatan",
         custom_model_id: Optional[str] = None,
+        files: Optional[List[Tuple[bytes, str, str]]] = None,
     ) -> Dict[str, Any]:
-        """OCR & parse Bank Guarantee, Surety Bond, Contract, or Bid Letter using Gemini AI or Custom AI."""
+        """OCR & parse Bank Guarantee, Surety Bond, Contract, or Bid Letter across 1 or more files."""
         if not self.is_configured_for("analysis", ai_tier=ai_tier, custom_model_id=custom_model_id):
             raise AIExtractionError("Layanan ekstraksi AI belum dikonfigurasi (GEMINI_API_KEY / Custom AI).")
 
-        parts_payload: List[Dict[str, Any]] = []
-        if mime_type.startswith("image/") or mime_type == "application/pdf":
-            b64_data = base64.b64encode(file_content).decode("ascii")
-            parts_payload.append({"inline_data": {"mime_type": mime_type, "data": b64_data}})
+        file_list: List[Tuple[bytes, str, str]] = list(files or [])
+        if not file_list and file_content is not None:
+            file_list.append((file_content, mime_type, filename or "jaminan.pdf"))
 
-        extracted_text = self._extract_document_text(file_content, mime_type, filename)
+        parts_payload, extracted_text = self._prepare_multifile_context(file_list)
         if extracted_text:
-            prompt = f"TEKS HASIL PEMBACAAN DOKUMEN:\n\"\"\"\n{extracted_text[:18000]}\n\"\"\"\n\n{EXTRACTION_PROMPT}"
+            prompt = f"TEKS HASIL PEMBACAAN DOKUMEN ({len(file_list)} berkas):\n\"\"\"\n{extracted_text}\n\"\"\"\n\n{EXTRACTION_PROMPT}"
         else:
             prompt = EXTRACTION_PROMPT
 
@@ -1085,29 +1128,30 @@ class GeminiService:
 
     async def extract_criteria_from_document(
         self,
-        file_content: bytes,
-        mime_type: str,
-        filename: str,
+        file_content: Optional[bytes] = None,
+        mime_type: str = "application/pdf",
+        filename: str = "kriteria_evaluasi.pdf",
         ai_tier: str = "cekatan",
         custom_model_id: Optional[str] = None,
+        files: Optional[List[Tuple[bytes, str, str]]] = None,
     ) -> Dict[str, Any]:
         """
         Extract structured checklist criteria (with categories, guidance, mandatory flags, and weights)
-        from an uploaded template file (PDF, DOCX, XLSX, CSV, TXT, or scanned image).
+        from 1 or more uploaded template files (PDF, DOCX, XLSX, CSV, TXT, or scanned images).
         """
         if not self.is_configured_for("analysis", ai_tier=ai_tier, custom_model_id=custom_model_id):
             raise AIExtractionError("Layanan AI belum dikonfigurasi (GEMINI_API_KEY / Custom AI).")
 
-        extracted_text = self._extract_document_text(file_content, mime_type, filename)
-        parts_payload: List[Dict[str, Any]] = []
+        file_list: List[Tuple[bytes, str, str]] = list(files or [])
+        if not file_list and file_content is not None:
+            file_list.append((file_content, mime_type, filename))
 
-        if mime_type.startswith("image/") or mime_type == "application/pdf":
-            b64_data = base64.b64encode(file_content).decode("ascii")
-            parts_payload.append({"inline_data": {"mime_type": mime_type, "data": b64_data}})
+        parts_payload, extracted_text = self._prepare_multifile_context(file_list)
+        display_names = ", ".join(f[2] for f in file_list) or filename
 
-        prompt = EXTRACT_CRITERIA_PROMPT.replace("{filename}", filename)
+        prompt = EXTRACT_CRITERIA_PROMPT.replace("{filename}", display_names)
         if extracted_text:
-            full_prompt = f"ISI DOKUMEN SUMBER KRITERIA:\n\"\"\"\n{extracted_text[:20000]}\n\"\"\"\n\n{prompt}"
+            full_prompt = f"ISI DOKUMEN SUMBER KRITERIA ({len(file_list)} berkas):\n\"\"\"\n{extracted_text}\n\"\"\"\n\n{prompt}"
         elif not parts_payload:
             raise AIExtractionError(
                 "Format file kriteria tidak dapat dibaca. Gunakan berkas PDF, DOCX, XLSX, CSV, TXT, atau gambar (PNG/JPG)."
@@ -1166,18 +1210,19 @@ class GeminiService:
 
     async def validate_document_checklist(
         self,
-        file_content: bytes,
-        mime_type: str,
-        checklist_items: List[Union[str, Dict[str, Any]]],
+        file_content: Optional[bytes] = None,
+        mime_type: str = "application/pdf",
+        checklist_items: List[Union[str, Dict[str, Any]]] = (),
         custom_prompt: Optional[str] = None,
         document_name: Optional[str] = None,
         available_workflow_stages: Optional[List[str]] = None,
         ai_tier: str = "cekatan",
         allow_long_timeout: bool = False,
         custom_model_id: Optional[str] = None,
+        files: Optional[List[Tuple[bytes, str, str]]] = None,
     ) -> Dict[str, Any]:
         """
-        Validate any document against user-supplied weighted checklist rules and prompt using Gemini AI or Custom AI.
+        Validate 1 or multiple bundled documents against user-supplied weighted checklist rules and prompt.
         Never uses mock/fallback results.
         """
         if not checklist_items:
@@ -1191,6 +1236,10 @@ class GeminiService:
 
         if not self.is_configured_for("analysis", ai_tier=ai_tier, custom_model_id=custom_model_id):
             raise AIExtractionError("Layanan validasi AI belum dikonfigurasi (GEMINI_API_KEY / Custom AI).")
+
+        file_list: List[Tuple[bytes, str, str]] = list(files or [])
+        if not file_list and file_content is not None:
+            file_list.append((file_content, mime_type, document_name or "Dokumen Pengadaan"))
 
         # Format rich checklist lines with weights, mandatory flag, and guidance
         bullet_lines: List[str] = []
@@ -1215,24 +1264,19 @@ class GeminiService:
             else "- Penyusunan RKS & Spesifikasi Teknis\n- Rapat Pra-Tender\n- Pengumuman Pengadaan\n- Pemasukan Dokumen Penawaran\n- Evaluasi Dokumen Penawaran\n- Negosiasi Teknis & Harga\n- Penunjukan Pemenang"
         )
 
+        combined_doc_label = document_name or ", ".join(f[2] for f in file_list) or "Dokumen Pengadaan"
         prompt_text = (
             DOCUMENT_CHECKLIST_PROMPT_TEMPLATE
             .replace("{checklist_bullets}", bullets)
             .replace("{custom_prompt}", custom_prompt or "Periksa kelengkapan, akurasi angka/jadwal, konsistensi istilah, dan kepatuhan terhadap pedoman pengadaan barang/jasa Pertamina.")
-            .replace("{document_name}", document_name or "Dokumen Pengadaan")
+            .replace("{document_name}", combined_doc_label)
             .replace("{workflow_stages_ref}", stages_ref)
         )
 
-        extracted_text = self._extract_document_text(file_content, mime_type, document_name)
-        parts_payload: List[Dict[str, Any]] = []
-
-        # Pass multimodal inline_data for PDF or images
-        if mime_type.startswith("image/") or mime_type == "application/pdf":
-            b64_data = base64.b64encode(file_content).decode("ascii")
-            parts_payload.append({"inline_data": {"mime_type": mime_type, "data": b64_data}})
+        parts_payload, extracted_text = self._prepare_multifile_context(file_list)
 
         if extracted_text:
-            full_prompt = f"KANDUNGAN TEKS HASIL EKSTRAKSI DOKUMEN:\n\"\"\"\n{extracted_text[:20000]}\n\"\"\"\n\n{prompt_text}"
+            full_prompt = f"KANDUNGAN TEKS HASIL EKSTRAKSI ({len(file_list)} BERKAS):\n\"\"\"\n{extracted_text}\n\"\"\"\n\n{prompt_text}"
         else:
             full_prompt = prompt_text
 
@@ -1266,35 +1310,31 @@ class GeminiService:
         page_context_text: str = "",
         ai_tier: str = "cekatan",
         custom_model_id: Optional[str] = None,
+        attachments: Optional[List[Tuple[bytes, str, str]]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """
-        Omni-Search Generative AI Assistant (Internal Cekatan or explicitly selected Custom AI without fallback).
-        Answers questions grounded in live PRIMA database context + optional single file attachment
-        and parses actionable commands.
+        Omni-Search Generative AI Assistant (Internal or Custom AI without fallback).
+        Answers questions grounded in live PRIMA database context + 1 or more file attachments.
         """
         if not self.is_configured_for("chat", ai_tier=ai_tier, custom_model_id=custom_model_id):
             raise AIExtractionError("Layanan AI belum dikonfigurasi (GEMINI_API_KEY / Custom AI).")
 
         attachment_section = ""
         parts_payload: List[Dict[str, Any]] = []
-
-        if attachment_bytes and attachment_filename:
-            safe_mime = (attachment_mime or "application/octet-stream").lower()
-            extracted_doc_text = self._extract_document_text(
-                attachment_bytes, safe_mime, attachment_filename
+        file_list: List[Tuple[bytes, str, str]] = list(attachments or [])
+        if not file_list and attachment_bytes and attachment_filename:
+            file_list.append(
+                (attachment_bytes, (attachment_mime or "application/octet-stream").lower(), attachment_filename)
             )
-            if safe_mime.startswith("image/") or safe_mime == "application/pdf":
-                b64_data = base64.b64encode(attachment_bytes).decode("ascii")
-                parts_payload.append(
-                    {"inline_data": {"mime_type": safe_mime, "data": b64_data}}
-                )
 
+        if file_list:
+            parts_payload, combined_text = self._prepare_multifile_context(file_list)
+            names_desc = ", ".join(f'"{f[2]}"' for f in file_list)
             attachment_section = f"""
-BERKAS LAMPIRAN YANG DIUNGGAH PENGGUNA SAAT INI:
-- Nama File: "{attachment_filename}" (Tipe: {safe_mime})
+BERKAS LAMPIRAN YANG DIUNGGAH PENGGUNA SAAT INI ({len(file_list)} berkas: {names_desc}):
 - Ekstraksi Teks Berkas:
 \"\"\"
-{(extracted_doc_text or "(Analisis langsung dari visual/PDF lampiran di atas)")[:18000]}
+{(combined_text or "(Analisis langsung dari visual/PDF lampiran di atas)")}
 \"\"\"
 """
 

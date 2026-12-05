@@ -124,6 +124,7 @@ class DocumentValidationResponseDto(BaseModel):
     document_file_url: Optional[str] = Field(None, description="S3 URL or path to uploaded document")
     file_url_signed: Optional[str] = Field(None, description="Presigned S3/storage URL for viewing the document")
     mime_type: Optional[str] = Field(None, description="Document MIME type")
+    attachments: List[Dict[str, Any]] = Field(default_factory=list, description="List of all uploaded attachments in this analysis")
     profile_id: Optional[str] = Field(None, description="Used validation profile template ID")
     profile_name: Optional[str] = Field(None, description="Used validation profile template name")
     overall_score: float = Field(..., description="Weighted document compliance score between 0 and 100")
@@ -186,6 +187,7 @@ class ValidationLogListItemDto(BaseModel):
     profile_name: Optional[str] = None
     document_name: str
     document_file_url: Optional[str] = None
+    attachments: List[Dict[str, Any]] = Field(default_factory=list)
     overall_score: float
     passing_score_threshold: Optional[float] = 80.0
     compliance_status: str

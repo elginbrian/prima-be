@@ -43,6 +43,12 @@ from src.presentation.dependencies import (
 )
 from src.application.dtos.response_wrapper import success_response
 from src.infrastructure.storage.s3_service import s3_service
+from src.infrastructure.storage.attachments_helper import (
+    MAX_FILES_PER_ENTITY,
+    hydrate_attachments,
+    read_upload_files_list,
+    upload_multiple_files_to_storage,
+)
 from src.infrastructure.ai.gemini_service import gemini_service
 
 router = APIRouter(prefix="/documents", tags=["Documents - D1 & D2"])
@@ -134,16 +140,140 @@ async def delete_validation_profile(
 
 # ─── MODUL D1: AI DOCUMENT INTAKE, CHECKLIST VALIDATION & PUBLISH ───────────
 
-@router.post("/extract-criteria", response_model=dict, summary="Extract checklist criteria & weights from uploaded file (PDF/DOCX/XLSX/CSV)")
+@router.post("/upload-files", summary="Upload 1 to 10 files directly to storage (S3 or local fallback)")
+async def upload_multiple_files_raw(
+    files: Optional[List[UploadFile]] = File(None),
+    file: Optional[UploadFile] = File(None),
+    prefix: str = Form("documents/direct"),
+):
+    """Uploads 1..10 files and returns attachment metadata + presigned URLs for binding to documents/revisions."""
+    collected = await read_upload_files_list(files=files, file=file, max_files=MAX_FILES_PER_ENTITY)
+    uploaded_meta = upload_multiple_files_to_storage(
+        collected,
+        prefix=prefix or "documents/direct",
+        max_files=MAX_FILES_PER_ENTITY,
+    )
+    return success_response(
+        data=hydrate_attachments(uploaded_meta),
+        message=f"{len(uploaded_meta)} berkas berhasil diunggah ke storage",
+    )
+
+
+@router.post("/upload-batch", summary="Upload 1 to 10 documents directly to a procurement job (Pekerjaan)")
+async def upload_documents_batch_to_job(
+    request_id: str = Form(...),
+    files: Optional[List[UploadFile]] = File(None),
+    file: Optional[UploadFile] = File(None),
+    doc_type: str = Form("Wajib"),
+    document_kind: Optional[str] = Form("Lainnya"),
+    status: str = Form("Lulus Verifikasi"),
+    mode: str = Form("individual", description="individual = 1 record per file | bundle = 1 record with multiple attachments"),
+    bundle_name: Optional[str] = Form(None),
+    next_action: Optional[str] = Form(None),
+    user: UserModel = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Allows uploading 1..10 files directly into a single procurement job (local or Google Drive imported)."""
+    from uuid import uuid4
+    from datetime import datetime, timezone
+    from src.infrastructure.models.procurement_model import ProcurementRequestModel
+    from src.infrastructure.models.activity_model import ProcurementActivityLogModel
+
+    proc_res = await db.execute(select(ProcurementRequestModel).where(ProcurementRequestModel.id == request_id))
+    proc = proc_res.scalars().first()
+    if not proc:
+        raise HTTPException(status_code=404, detail=f"Pekerjaan '{request_id}' tidak ditemukan")
+
+    collected = await read_upload_files_list(files=files, file=file, max_files=MAX_FILES_PER_ENTITY)
+    batch_id = uuid4().hex[:8].upper()
+    uploaded_meta = upload_multiple_files_to_storage(
+        collected,
+        prefix=f"documents/{request_id}/{batch_id}",
+        max_files=MAX_FILES_PER_ENTITY,
+    )
+    now = datetime.now(timezone.utc)
+    created_docs: List[DocumentModel] = []
+
+    if (mode or "").lower() == "bundle" and len(uploaded_meta) > 1:
+        doc_title = (bundle_name or "").strip() or f"{uploaded_meta[0]['file_name']} (+{len(uploaded_meta) - 1} berkas)"
+        doc = DocumentModel(
+            id=f"DOC-{uuid4().hex[:8].upper()}",
+            request_id=request_id,
+            name=doc_title,
+            type=doc_type or "Wajib",
+            document_kind=document_kind or "Lainnya",
+            status=status or "Lulus Verifikasi",
+            upload_date=now,
+            pic_id=user.id,
+            pic_name=user.name,
+            issues=[],
+            next_action=next_action or "Berkas bundel siap ditinjau tim pengadaan",
+            procurement_step=proc.current_step,
+            file_url=uploaded_meta[0]["file_url"],
+            mime_type=uploaded_meta[0].get("mime_type"),
+            attachments=uploaded_meta,
+            version_number=1,
+        )
+        db.add(doc)
+        created_docs.append(doc)
+    else:
+        for meta in uploaded_meta:
+            doc = DocumentModel(
+                id=f"DOC-{uuid4().hex[:8].upper()}",
+                request_id=request_id,
+                name=meta["file_name"],
+                type=doc_type or "Wajib",
+                document_kind=document_kind or "Lainnya",
+                status=status or "Lulus Verifikasi",
+                upload_date=now,
+                pic_id=user.id,
+                pic_name=user.name,
+                issues=[],
+                next_action=next_action or "Berkas siap ditinjau tim pengadaan",
+                procurement_step=proc.current_step,
+                file_url=meta["file_url"],
+                mime_type=meta.get("mime_type"),
+                attachments=[meta],
+                version_number=1,
+            )
+            db.add(doc)
+            created_docs.append(doc)
+
+    act = ProcurementActivityLogModel(
+        id=uuid4().hex,
+        request_id=request_id,
+        user_id=user.id,
+        user_name=user.name,
+        action="DOCUMENT_BATCH_UPLOADED",
+        previous_state=proc.current_step,
+        new_state=proc.current_step,
+        notes=f"{len(uploaded_meta)} berkas diunggah sekaligus ke pekerjaan oleh {user.name}.",
+        created_at=now,
+    )
+    db.add(act)
+    await db.commit()
+    for d in created_docs:
+        await db.refresh(d)
+        n8n_webhook_service.emit("document.uploaded", _serialize_doc_event(d), actor={"id": user.id, "name": user.name})
+
+    return success_response(
+        data=[_serialize_document_response(d) for d in created_docs],
+        message=f"{len(uploaded_meta)} berkas berhasil diunggah ke pekerjaan {request_id}",
+        code=201,
+    )
+
+
+@router.post("/extract-criteria", response_model=dict, summary="Extract checklist criteria & weights from 1 or more uploaded files")
 async def extract_criteria_from_file(
-    file: UploadFile = File(...),
+    files: Optional[List[UploadFile]] = File(None),
+    file: Optional[UploadFile] = File(None),
     ai_tier: str = Form("cekatan", description="AI model tier: cekatan | cermat | cerdas | custom"),
     user: UserModel = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Uploads a criteria template document (PDF, DOCX, XLSX, CSV, TXT, or scanned image)
-    and extracts structured checklist rules with percentage weights using Gemini AI or Custom AI.
+    Uploads 1..10 criteria template documents (PDF, DOCX, XLSX, CSV, TXT, or scanned images)
+    and extracts merged structured checklist rules with percentage weights using Gemini AI or Custom AI.
     """
     try:
         from src.presentation.api.v1.integrations import _load_synced_integration_config
@@ -151,29 +281,29 @@ async def extract_criteria_from_file(
     except Exception:
         pass
 
-    file_bytes = await file.read()
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="File kriteria yang diunggah kosong")
-
-    filename = file.filename or "kriteria_evaluasi.pdf"
-    mime_type = file.content_type or "application/octet-stream"
+    collected = await read_upload_files_list(files=files, file=file, max_files=MAX_FILES_PER_ENTITY)
+    filename = (
+        collected[0][2]
+        if len(collected) == 1
+        else f"{collected[0][2]} (+{len(collected) - 1} berkas)"
+    )
 
     extracted = await gemini_service.extract_criteria_from_document(
-        file_content=file_bytes,
-        mime_type=mime_type,
         filename=filename,
         ai_tier=ai_tier,
+        files=collected,
     )
     return success_response(
         data=extracted,
-        message=f"Berhasil mengekstrak {len(extracted.get('checklist_rules', []))} kriteria dari berkas '{filename}'",
+        message=f"Berhasil mengekstrak {len(extracted.get('checklist_rules', []))} kriteria dari {len(collected)} berkas",
         code=200,
     )
 
 
-@router.post("/analyze-checklist", response_model=dict, summary="Analyze any document against checklist & prompt (Modul D1)")
+@router.post("/analyze-checklist", response_model=dict, summary="Analyze 1 or more documents in a single analysis against checklist & prompt (Modul D1)")
 async def analyze_document_checklist(
-    file: UploadFile = File(...),
+    files: Optional[List[UploadFile]] = File(None),
+    file: Optional[UploadFile] = File(None),
     request_id: Optional[str] = Form(None, description="Optional associated procurement request ID"),
     profile_id: Optional[str] = Form(None, description="Optional saved validation profile / template ID"),
     checklist_items: Optional[str] = Form(None, description="Optional ad-hoc checklist items (JSON string or newline-delimited)"),
@@ -185,11 +315,9 @@ async def analyze_document_checklist(
     uc: AnalyzeDocumentChecklistUseCase = Depends(get_analyze_document_uc),
 ):
     """
-    Modul D1: User inputs any document + optional saved validation profile or custom checklist / prompt.
-    Gemini AI validates each checklist item, calculates score, enforces mandatory rules,
-    provides actionable advice, and extracts workflow stages with auto-clear detection.
+    Modul D1: User inputs 1..10 documents + optional saved validation profile or custom checklist / prompt.
+    Gemini AI validates each checklist item holistically across all attached files.
     """
-    # 1. Parse checklist items if supplied
     parsed_items: List[Any] = []
     if checklist_items:
         try:
@@ -201,17 +329,11 @@ async def analyze_document_checklist(
         except Exception:
             parsed_items = [s.strip() for s in checklist_items.split("\n") if s.strip()]
 
-    # 2. Read file bytes
-    file_bytes = await file.read()
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="File yang diunggah kosong")
+    collected = await read_upload_files_list(files=files, file=file, max_files=MAX_FILES_PER_ENTITY)
+    primary_bytes, mime_type, filename = collected[0]
 
-    filename = file.filename or "dokumen_pengadaan.pdf"
-    mime_type = file.content_type or "application/pdf"
-
-    # 3. Execute validation use case with profile, AI tier & async background processing
     result_dto: DocumentValidationResponseDto = await uc.execute(
-        file_content=file_bytes,
+        file_content=primary_bytes,
         filename=filename,
         mime_type=mime_type,
         profile_id=profile_id,
@@ -223,6 +345,7 @@ async def analyze_document_checklist(
         request_id=request_id,
         ai_tier=ai_tier,
         async_mode=async_mode,
+        files=collected,
     )
 
     is_bg = result_dto.processing_status == "processing"
@@ -369,6 +492,12 @@ async def get_validation_logs(
             "profile_name": l.profile_name,
             "document_name": l.document_name,
             "document_file_url": l.document_file_url,
+            "attachments": hydrate_attachments(
+                getattr(l, "attachments", None),
+                fallback_file_url=l.document_file_url,
+                fallback_file_name=l.document_name,
+                fallback_mime_type=l.mime_type,
+            ),
             "overall_score": l.overall_score,
             "passing_score_threshold": l.passing_score_threshold or 80.0,
             "compliance_status": l.compliance_status,
@@ -388,6 +517,24 @@ async def get_validation_logs(
 
 # ─── MODUL D2: EXISTING DOCUMENT REPOSITORY & REVISIONS ──────────────────────
 
+def _serialize_document_response(doc: DocumentModel) -> dict:
+    item = DocumentResponseDto.model_validate(doc).model_dump()
+    hydrated_atts = hydrate_attachments(
+        getattr(doc, "attachments", None),
+        fallback_file_url=doc.file_url,
+        fallback_file_name=doc.name,
+        fallback_mime_type=doc.mime_type,
+    )
+    item["attachments"] = hydrated_atts
+    if doc.file_url:
+        item["file_url_signed"] = s3_service.generate_presigned_url(
+            doc.file_url, expiration=1800, inline_filename=doc.name
+        )
+    elif hydrated_atts:
+        item["file_url_signed"] = hydrated_atts[0].get("file_url_signed")
+    return item
+
+
 @router.get("", response_model=dict)
 async def get_documents(request_id: Optional[str] = None, db: AsyncSession = Depends(get_db)):
     """Get all documents (Modul D2 - Checklist Pratender)"""
@@ -398,14 +545,7 @@ async def get_documents(request_id: Optional[str] = None, db: AsyncSession = Dep
     result = await db.execute(query)
     docs = result.scalars().all()
     
-    dto_list = []
-    for d in docs:
-        item = DocumentResponseDto.model_validate(d).model_dump()
-        if d.file_url:
-            item["file_url_signed"] = s3_service.generate_presigned_url(
-                d.file_url, expiration=1800, inline_filename=d.name
-            )
-        dto_list.append(item)
+    dto_list = [_serialize_document_response(d) for d in docs]
     return success_response(data=dto_list, message="Documents fetched")
 
 
@@ -415,22 +555,13 @@ async def get_document_by_id(id: str, db: AsyncSession = Depends(get_db)):
     doc = result.scalars().first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
-    item = DocumentResponseDto.model_validate(doc).model_dump()
-    if doc.file_url:
-        item["file_url_signed"] = s3_service.generate_presigned_url(
-            doc.file_url, expiration=1800, inline_filename=doc.name
-        )
-    return success_response(data=item, message=f"Document {id} fetched")
+    return success_response(data=_serialize_document_response(doc), message=f"Document {id} fetched")
 
 
 def _serialize_doc_event(doc: DocumentModel, extra: Optional[dict] = None) -> dict:
-    item = DocumentResponseDto.model_validate(doc).model_dump()
-    if doc.file_url:
-        signed = s3_service.generate_presigned_url(
-            doc.file_url, expiration=1800, inline_filename=doc.name
-        )
-        item["file_url_signed"] = signed
-        item["file_view_url"] = signed
+    item = _serialize_document_response(doc)
+    if item.get("file_url_signed"):
+        item["file_view_url"] = item["file_url_signed"]
     if extra:
         item.update(extra)
     return item
@@ -439,34 +570,48 @@ def _serialize_doc_event(doc: DocumentModel, extra: Optional[dict] = None) -> di
 @router.post("", response_model=dict)
 async def add_document(payload: DocumentCreateDto, db: AsyncSession = Depends(get_db)):
     """Upload / add a new document record"""
-    doc = DocumentModel(**payload.model_dump())
+    payload_dict = payload.model_dump()
+    if payload_dict.get("attachments"):
+        payload_dict["attachments"] = [
+            a.model_dump() if hasattr(a, "model_dump") else dict(a)
+            for a in payload_dict["attachments"]
+        ]
+        if not payload_dict.get("file_url"):
+            payload_dict["file_url"] = payload_dict["attachments"][0].get("file_url")
+    doc = DocumentModel(**payload_dict)
     db.add(doc)
     await db.commit()
     await db.refresh(doc)
     doc_payload = _serialize_doc_event(doc)
     n8n_webhook_service.emit("document.uploaded", doc_payload, actor={"id": doc.pic_id, "name": doc.pic_name})
-    return success_response(data=DocumentResponseDto.model_validate(doc).model_dump(), message="Document added", code=201)
+    return success_response(data=_serialize_document_response(doc), message="Document added", code=201)
 
 
 @router.put("/{id}", response_model=dict)
 @router.patch("/{id}", response_model=dict)
 @router.patch("/{id}/status", response_model=dict)
 async def update_document(id: str, payload: DocumentUpdateDto, db: AsyncSession = Depends(get_db)):
-    """Update document verification status"""
+    """Update document verification status or attachments"""
     result = await db.execute(select(DocumentModel).where(DocumentModel.id == id))
     doc = result.scalars().first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
     previous_status = doc.status
-    for k, v in payload.model_dump(exclude_unset=True).items():
+    update_dict = payload.model_dump(exclude_unset=True)
+    if "attachments" in update_dict and update_dict["attachments"] is not None:
+        update_dict["attachments"] = [
+            a.model_dump() if hasattr(a, "model_dump") else dict(a)
+            for a in update_dict["attachments"]
+        ]
+    for k, v in update_dict.items():
         setattr(doc, k, v)
         
     await db.commit()
     await db.refresh(doc)
     doc_payload = _serialize_doc_event(doc, extra={"previous_status": previous_status})
     n8n_webhook_service.emit("document.status_changed", doc_payload, actor={"id": doc.pic_id, "name": doc.pic_name})
-    return success_response(data=DocumentResponseDto.model_validate(doc).model_dump(), message=f"Document {id} status updated")
+    return success_response(data=_serialize_document_response(doc), message=f"Document {id} status updated")
 
 
 @router.get("/{id}/view-url", response_model=dict)
@@ -529,8 +674,14 @@ async def delete_document(id: str, db: AsyncSession = Depends(get_db)):
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
+    keys_to_delete = set()
     if doc.file_url:
-        s3_service.delete_file(doc.file_url)
+        keys_to_delete.add(doc.file_url)
+    for att in list(getattr(doc, "attachments", None) or []):
+        if isinstance(att, dict) and att.get("file_url"):
+            keys_to_delete.add(att["file_url"])
+    for key in keys_to_delete:
+        s3_service.delete_file(key)
 
     val_res = await db.execute(
         select(DocumentValidationLogModel).where(DocumentValidationLogModel.document_id == id)
@@ -566,6 +717,23 @@ async def create_document_revision(id: str, payload: DocumentRevisionCreateDto, 
     max_v = max([d.version_number for d in all_family], default=1)
     new_v = max_v + 1
 
+    rev_attachments = [
+        a.model_dump() if hasattr(a, "model_dump") else dict(a)
+        for a in (payload.attachments or [])
+    ]
+    resolved_file_url = (
+        payload.file_url
+        or (rev_attachments[0].get("file_url") if rev_attachments else None)
+        or parent_doc.file_url
+    )
+    resolved_mime = (
+        payload.mime_type
+        or (rev_attachments[0].get("mime_type") if rev_attachments else None)
+        or parent_doc.mime_type
+    )
+    if not rev_attachments:
+        rev_attachments = list(getattr(parent_doc, "attachments", None) or [])
+
     new_doc = DocumentModel(
         request_id=parent_doc.request_id,
         name=payload.name or parent_doc.name,
@@ -579,8 +747,9 @@ async def create_document_revision(id: str, payload: DocumentRevisionCreateDto, 
         procurement_step=parent_doc.procurement_step,
         document_date=payload.document_date or parent_doc.document_date,
         document_number=payload.document_number or parent_doc.document_number,
-        file_url=payload.file_url or parent_doc.file_url,
-        mime_type=payload.mime_type or parent_doc.mime_type,
+        file_url=resolved_file_url,
+        mime_type=resolved_mime,
+        attachments=rev_attachments,
         version_number=new_v,
         parent_document_id=root_id,
         revision_notes=payload.revision_notes,
@@ -606,7 +775,7 @@ async def create_document_revision(id: str, payload: DocumentRevisionCreateDto, 
     n8n_webhook_service.emit("document.revised", rev_payload, actor={"id": payload.pic_id, "name": payload.pic_name})
 
     return success_response(
-        data=DocumentResponseDto.model_validate(new_doc).model_dump(),
+        data=_serialize_document_response(new_doc),
         message=f"Document revision v{new_v} created",
         code=201
     )
@@ -630,6 +799,6 @@ async def get_document_revisions(id: str, db: AsyncSession = Depends(get_db)):
         .order_by(DocumentModel.version_number.asc())
     )
     revisions = rev_res.scalars().all()
-    data = [DocumentResponseDto.model_validate(r).model_dump() for r in revisions]
+    data = [_serialize_document_response(r) for r in revisions]
 
     return success_response(data=data, message=f"Fetched {len(data)} document versions")

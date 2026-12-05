@@ -73,6 +73,7 @@ class DocumentValidationLogModel(Base):
     document_name = Column(String(255), nullable=False)
     document_file_url = Column(Text, nullable=True)
     mime_type = Column(String(100), nullable=True)
+    attachments = Column(JSON, nullable=False, default=list, server_default="[]")
     
     # User inputs
     user_prompt = Column(Text, nullable=True)
