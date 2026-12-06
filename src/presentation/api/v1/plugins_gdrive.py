@@ -40,6 +40,14 @@ class GoogleDriveDownloadOAuthDto(BaseModel):
 
 class GoogleDriveDownloadLinkDto(BaseModel):
     url: str = Field(..., min_length=1)
+    file_name: Optional[str] = None
+
+
+class GoogleDriveInspectFolderDto(BaseModel):
+    url_or_id: str = Field(..., min_length=1)
+    access_token: Optional[str] = None
+    include_subfolders: bool = Field(default=True)
+    max_depth: int = Field(default=2, ge=0, le=3)
 
 
 def _file_download_response(file_bytes: bytes, mime_type: str, filename: str) -> Response:
@@ -129,9 +137,32 @@ async def download_from_google_drive_oauth(payload: GoogleDriveDownloadOAuthDto)
 async def download_from_google_drive_link(payload: GoogleDriveDownloadLinkDto):
     try:
         file_bytes, mime_type, filename = await google_drive_service.download_from_share_link(
-            payload.url
+            payload.url,
+            preferred_name=payload.file_name,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
     return _file_download_response(file_bytes, mime_type, filename)
+
+
+@router.post(
+    "/inspect-folder",
+    summary="List downloadable files inside a Google Drive folder link (OAuth, API Key, or public embed)",
+    dependencies=[Depends(get_current_user)],
+)
+async def inspect_google_drive_folder(payload: GoogleDriveInspectFolderDto):
+    try:
+        folder_info = await google_drive_service.inspect_folder(
+            url_or_id=payload.url_or_id,
+            access_token=payload.access_token,
+            include_subfolders=payload.include_subfolders,
+            max_depth=payload.max_depth,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    return success_response(
+        data=folder_info,
+        message=f"Ditemukan {folder_info['total_found']} berkas di folder '{folder_info['folder_name']}'",
+    )
